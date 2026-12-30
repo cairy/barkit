@@ -89,6 +89,8 @@ daemon 插件按 role 区分熔断策略（见方案 §3.4）：
 - **Secure Event Input**：开启该保护的应用（1Password、部分银行/密码框）收不到注入
   事件，静默失败，不提示（系统级限制，应用主动拦截）。
 - 注入前会检测输入法并自动切换到 ABC；`auto_switch_ime: false` 时需手动切换。
+- 英文/符号按真实虚拟键码发送；中文、emoji 等无法映射成单个键码的字符回退 Unicode
+  直注，在只认物理键码的窗口（部分游戏/远程桌面）里仍可能显示为 `a`。
 - 输入文本以明文存于 `config.yaml`（`chmod 600` 保护），暂不进 Keychain。
 
 ## route_guard 使用

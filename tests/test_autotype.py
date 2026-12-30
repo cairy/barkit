@@ -91,6 +91,89 @@ def test_validate_profile():
     assert validate_profile("cloudclient", "pw", 3) is None
 
 
+# ---------- 字符 → 真实虚拟键码（不能把所有字符都贴在 keycode=0 上） ----------
+
+
+def test_us_keymap_covers_all_printable_ascii():
+    """兜底 US 表覆盖 ASCII 32..126，且大小写靠 Shift 区分。"""
+    for code in range(32, 127):
+        assert chr(code) in engine.US_KEYMAP, f"US 表漏了 {chr(code)!r}"
+    assert engine.US_KEYMAP["a"] == (0, 0)
+    assert engine.US_KEYMAP["A"] == (0, engine.SHIFT_FLAG)
+    assert engine.US_KEYMAP["!"] == (18, engine.SHIFT_FLAG)
+    assert engine.US_KEYMAP["h"] == (4, 0)
+
+
+def test_char_to_key_uses_carbon_layout(monkeypatch):
+    """映射走键盘布局反查；映射不到单个键码的字符返回 None（交 Unicode 回退）。"""
+    monkeypatch.setattr(engine.TIS, "keymap", lambda: engine.US_KEYMAP)
+    assert engine.char_to_key("h") == (4, 0)
+    assert engine.char_to_key("H") == (4, engine.SHIFT_FLAG)
+    assert engine.char_to_key("!") == (18, engine.SHIFT_FLAG)
+    assert engine.char_to_key(" ") == (49, 0)
+    assert engine.char_to_key("密") is None
+    assert engine.char_to_key("\U0001f600") is None
+
+
+def test_char_to_key_with_real_carbon_keymap():
+    """真机验证 Carbon UCKeyTranslate 反查：a / A / ! / h 与 ABC 布局一致。"""
+    if not engine.TIS.available or engine.TIS.keymap() is None:
+        pytest.skip("当前环境没有可用的 Carbon 键盘布局")
+    sid, is_layout = engine.TIS.current()
+    if is_layout and sid != engine.ABC_ID:
+        pytest.skip("当前是非 ABC 英文布局，跳过固定键码断言")
+    assert engine.char_to_key("a") == (0, 0)
+    assert engine.char_to_key("A") == (0, engine.SHIFT_FLAG)
+    assert engine.char_to_key("!") == (18, engine.SHIFT_FLAG)
+    assert engine.char_to_key("h") == (4, 0)
+    assert engine.char_to_key("密") is None
+
+
+def test_post_char_sends_real_keycode_and_modifiers(monkeypatch):
+    """_post_char 必须发真实键码 + 修饰键，而不是 keycode=0 + Unicode 字符串。"""
+    events: list[tuple[int, bool, int]] = []
+    unicode_calls: list[tuple[str, int]] = []
+
+    class FakeQuartz:
+        kCGHIDEventTap = 0
+
+        @staticmethod
+        def CGEventCreateKeyboardEvent(_src, code, down):
+            return {"code": code, "down": down, "flags": 0}
+
+        @staticmethod
+        def CGEventSetFlags(ev, flags):
+            ev["flags"] = flags
+
+        @staticmethod
+        def CGEventKeyboardSetUnicodeString(ev, length, ch):
+            unicode_calls.append((ch, length))
+
+        @staticmethod
+        def CGEventPost(_tap, ev):
+            events.append((ev["code"], ev["down"], ev["flags"]))
+
+    monkeypatch.setattr(engine, "Quartz", FakeQuartz)
+    monkeypatch.setattr(engine, "time_sleep", lambda s: None)
+    monkeypatch.setattr(
+        engine, "char_to_key",
+        lambda ch: {"A": (0, engine.SHIFT_FLAG), "h": (4, 0), "密": None}.get(ch),
+    )
+
+    engine.post_char("A")
+    assert events == [(0, True, engine.SHIFT_FLAG), (0, False, engine.SHIFT_FLAG)]
+    assert unicode_calls == [], "真键码路径不该再挂 Unicode 字符串"
+
+    events.clear()
+    engine.post_char("h")
+    assert events == [(4, True, 0), (4, False, 0)]
+
+    events.clear()
+    engine.post_char("密")
+    assert events == [(0, True, 0), (0, False, 0)]
+    assert unicode_calls == [("密", 1), ("密", 1)], "映射不到键码的字符仍走 Unicode 直注兜底"
+
+
 # ---------- inject（monkeypatch 不真发键） ----------
 
 

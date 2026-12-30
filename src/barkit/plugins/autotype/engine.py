@@ -1,9 +1,15 @@
-"""autotype 引擎：CGEvent Unicode 直注 + TIS 输入法处理（方案 §4.4，任务 2.5）。
+"""autotype 引擎：真实虚拟键码注入 + TIS 输入法处理（方案 §4.4，任务 2.5）。
 
 收编自 autotype_password.py，改造点：
 - CLI print 全部改为 logging，由宿主（GUI）统一落日志
 - 发送函数（_post_char/_post_keycode）为模块级可替换点，测试 monkeypatch 不真发键
 - inject() 支持 per_char（进度回调）与 should_stop（取消/中断），供 UI 编排
+
+字符键按当前键盘布局反查成**真实 virtual keycode ＋ 修饰键**（Carbon UCKeyTranslate）
+后发送，让只认物理键码的目标窗口（游戏、远程桌面、自绘输入框等）也能收对；
+中文 / emoji 等映射不到单个键码的字符回退 Unicode 直注。
+此前每个字符都固定发 keycode=0（A 键）＋ Unicode 字符串，那类窗口会把整段文本
+全解成 'a'（见 docs/architecture/components/一键输入设计.md）。
 
 已知限制（方案 §4.4）：开启 Secure Event Input 的应用（1Password、部分银行/密码框）
 收不到注入事件，静默失败；README 已注明，不影响 v1。
@@ -15,9 +21,22 @@ import logging
 
 log = logging.getLogger(__name__)
 
-# macOS virtual keycode（仅用于 Backspace / Return 等功能键）
+# macOS virtual keycode（功能键）
 BACKSPACE = 51
 RETURN = 36
+
+# CGEvent flags（与 Carbon Modifier 标志的高位对应：shift=0x0200，option=0x0800）
+SHIFT_FLAG = 0x00020000    # kCGEventFlagMaskShift
+ALT_FLAG = 0x00080000      # kCGEventFlagMaskAlternate
+
+# UCKeyTranslate 的 modifierKeyState = (Carbon modifiers >> 8) & 0xFF；
+# 顺序 0 → Shift → Option → Shift+Option，配合 setdefault 保证基本字符优先。
+_MOD_STATES = (
+    (0, 0x00),
+    (SHIFT_FLAG, 0x02),
+    (ALT_FLAG, 0x08),
+    (SHIFT_FLAG | ALT_FLAG, 0x0A),
+)
 
 try:
     import Quartz
@@ -31,13 +50,29 @@ except ImportError:
 # 发送原语（测试可 monkeypatch 模块级函数替换，避免真发键）
 # ----------------------------------------------------------------------------
 def _post_char(ch: str, interval: float) -> None:
-    """发送单个字符：CGEventKeyboardSetUnicodeString 直注，不受输入法影响。"""
+    """发送单个字符：按键盘布局发真实虚拟键码 + 修饰键。
+
+    只认物理键码的窗口会忽略 CGEvent 上的 Unicode 附加字段，所以不能像从前那样
+    把 keycode 固定为 0（A 键）再挂字符 —— 那会输出一长串 'a'。
+    布局里映射不到单个键码的字符（中文 / emoji 等）回退 Unicode 直注。
+    """
     if not _QUARTZ_OK:
         raise RuntimeError("Quartz 不可用，无法注入键盘事件")
-    ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
-    ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
-    Quartz.CGEventKeyboardSetUnicodeString(ev_down, len(ch), ch)
-    Quartz.CGEventKeyboardSetUnicodeString(ev_up, len(ch), ch)
+    key = char_to_key(ch)
+    if key is not None:
+        code, flags = key
+        ev_down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
+        ev_up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
+        if flags:
+            Quartz.CGEventSetFlags(ev_down, flags)
+            Quartz.CGEventSetFlags(ev_up, flags)
+    else:
+        ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+        ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+        # CGEventKeyboardSetUnicodeString 的长度单位是 UTF-16 code unit，不是 Python 字符数
+        utf16_len = len(ch.encode("utf-16-le")) // 2
+        Quartz.CGEventKeyboardSetUnicodeString(ev_down, utf16_len, ch)
+        Quartz.CGEventKeyboardSetUnicodeString(ev_up, utf16_len, ch)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
     time_sleep(interval)
@@ -107,11 +142,23 @@ class _TIS:
             lib.TISCreateInputSourceList.argtypes = [ctypes.c_void_p, ctypes.c_bool]
             lib.TISSelectInputSource.restype = ctypes.c_int32
             lib.TISSelectInputSource.argtypes = [ctypes.c_void_p]
+            cf.CFDataGetBytePtr.restype = ctypes.c_void_p
+            cf.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+            lib.LMGetKbdType.restype = ctypes.c_int16
+            lib.UCKeyTranslate.restype = ctypes.c_int32
+            lib.UCKeyTranslate.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint16),
+            ]
             self._ctypes = ctypes
             self._lib = lib
             self._cf = cf
             self._K_ID = ctypes.c_void_p.in_dll(lib, "kTISPropertyInputSourceID").value
             self._K_CAT = ctypes.c_void_p.in_dll(lib, "kTISPropertyInputSourceCategory").value
+            self._K_UCHR = ctypes.c_void_p.in_dll(lib, "kTISPropertyUnicodeKeyLayoutData").value
+            self._abc_data = None
             self._ok = True
         except Exception as e:  # noqa: BLE001
             self._err = str(e)
@@ -160,9 +207,102 @@ class _TIS:
             self._cf.CFRelease(arr)
         return ok
 
+    def _abc_uchr(self):
+        """取 ABC 布局的 uchr 数据并保留强引用（不切输入法）。
+
+        中文输入法下当前输入源没有 uchr；而注入前 ``ensure_english`` 会切到 ABC，
+        所以直接按 ABC 布局反查键码，与实际输入时的布局一致。
+        """
+        if self._abc_data is None:
+            arr = self._lib.TISCreateInputSourceList(None, False)
+            if arr:
+                try:
+                    for i in range(self._cf.CFArrayGetCount(arr)):
+                        s = self._cf.CFArrayGetValueAtIndex(arr, i)
+                        sid = self._cf2py(self._lib.TISGetInputSourceProperty(s, self._K_ID))
+                        if sid == ABC_ID:
+                            self._abc_data = self._lib.TISGetInputSourceProperty(s, self._K_UCHR)
+                            break
+                finally:
+                    self._cf.CFRelease(arr)
+        return self._abc_data
+
+    def _scan_keymap(self, ptr: int, kbd: int) -> dict[str, tuple[int, int]]:
+        """遍历 128 个虚拟键码 × 4 组修饰键，反查「字符 → (keycode, CGEvent flags)」。"""
+        ctypes = self._ctypes
+        keymap: dict[str, tuple[int, int]] = {}
+        for cg_flags, mod_state in _MOD_STATES:
+            for code in range(128):
+                dead = ctypes.c_uint32(0)
+                length = ctypes.c_uint32(0)
+                buf = (ctypes.c_uint16 * 4)()
+                err = self._lib.UCKeyTranslate(
+                    ptr, code, 0, mod_state, kbd, 1,  # kUCKeyActionDown, kUCKeyTranslateNoDeadKeysMask
+                    ctypes.byref(dead), 4, ctypes.byref(length), buf,
+                )
+                if err == 0 and length.value >= 1:
+                    keymap.setdefault(chr(buf[0]), (code, cg_flags))
+        return keymap
+
+    def keymap(self) -> dict[str, tuple[int, int]] | None:
+        """当前（或 ABC）键盘布局的键码表；绑定失败 / 取不到 uchr 时返回 None。"""
+        if not self._ok:
+            return None
+        cur = self._lib.TISCopyCurrentKeyboardInputSource()
+        data = self._lib.TISGetInputSourceProperty(cur, self._K_UCHR) if cur else None
+        ptr = self._cf.CFDataGetBytePtr(data) if data else None
+        if cur:
+            self._cf.CFRelease(cur)
+        if not ptr:
+            ptr = self._cf.CFDataGetBytePtr(self._abc_uchr() or None)
+        if not ptr:
+            return None
+        kbd = int(self._lib.LMGetKbdType())
+        cache_key = (ptr, kbd)
+        if cache_key not in _KEYMAP_CACHE:
+            _KEYMAP_CACHE[cache_key] = self._scan_keymap(ptr, kbd)
+        return _KEYMAP_CACHE[cache_key]
+
 
 TIS = _TIS()
 ABC_ID = "com.apple.keylayout.ABC"
+_KEYMAP_CACHE: dict[tuple[int, int], dict[str, tuple[int, int]]] = {}
+
+# Carbon 绑定不可用时的 US ABC 兜底表（下标 = ANSI virtual keycode，空串 = 该键无 ASCII 字符）
+_US_BASE = (
+    "a", "s", "d", "f", "h", "g", "z", "x", "c", "v",
+    "", "b", "q", "w", "e", "r", "y", "t", "1", "2",
+    "3", "4", "6", "5", "=", "9", "7", "-", "8", "0",
+    "]", "o", "u", "[", "i", "p", "", "l", "j", "'",
+    "k", ";", "\\", ",", "/", "n", "m", ".", "", " ", "`",
+)
+_US_SHIFT = (
+    "A", "S", "D", "F", "H", "G", "Z", "X", "C", "V",
+    "", "B", "Q", "W", "E", "R", "Y", "T", "!", "@",
+    "#", "$", "^", "%", "+", "(", "&", "_", "*", ")",
+    "}", "O", "U", "{", "I", "P", "", "L", "J", '"',
+    "K", ":", "|", "<", "?", "N", "M", ">", "", " ", "~",
+)
+
+
+def _us_keymap() -> dict[str, tuple[int, int]]:
+    km: dict[str, tuple[int, int]] = {}
+    for code, ch in enumerate(_US_BASE):
+        if ch:
+            km.setdefault(ch, (code, 0))
+    for code, ch in enumerate(_US_SHIFT):
+        if ch:
+            km.setdefault(ch, (code, SHIFT_FLAG))
+    return km
+
+
+US_KEYMAP = _us_keymap()
+
+
+def char_to_key(ch: str) -> tuple[int, int] | None:
+    """字符 → (virtual keycode, CGEvent flags)；布局里映射不到单个键码时返回 None。"""
+    km = TIS.keymap() or US_KEYMAP
+    return km.get(ch)
 
 
 def ensure_english(auto_switch: bool, require: bool) -> tuple[bool, str]:
