@@ -21,9 +21,11 @@ import logging
 
 log = logging.getLogger(__name__)
 
-# macOS virtual keycode（功能键）
+# macOS virtual keycode（功能键与修饰键）
 BACKSPACE = 51
 RETURN = 36
+SHIFT_KEYCODE = 56         # kVK_Shift（左 Shift）
+ALT_KEYCODE = 58           # kVK_Option（左 Option）
 
 # CGEvent flags（与 Carbon Modifier 标志的高位对应：shift=0x0200，option=0x0800）
 SHIFT_FLAG = 0x00020000    # kCGEventFlagMaskShift
@@ -49,11 +51,24 @@ except ImportError:
 # ----------------------------------------------------------------------------
 # 发送原语（测试可 monkeypatch 模块级函数替换，避免真发键）
 # ----------------------------------------------------------------------------
+def _post_raw_key(code: int, down: bool, flags: int = 0) -> None:
+    """发一个原始键事件；flags 叠加在原有 flags 上（保留 NonCoalesced 位）。"""
+    ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+    if flags:
+        Quartz.CGEventSetFlags(ev, Quartz.CGEventGetFlags(ev) | flags)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+
 def _post_char(ch: str, interval: float) -> None:
-    """发送单个字符：按键盘布局发真实虚拟键码 + 修饰键。
+    """发送单个字符：按键盘布局发真实虚拟键码 + 真实修饰键 down/up。
 
     只认物理键码的窗口会忽略 CGEvent 上的 Unicode 附加字段，所以不能像从前那样
     把 keycode 固定为 0（A 键）再挂字符 —— 那会输出一长串 'a'。
+
+    修饰键必须发真实的 down/up（keycode 56 Shift / 58 Option），不能只在字符事件
+    上打 CGEventSetFlags：靠修饰键状态机判断大小写的窗口收不到抬键就会把 Shift
+    一直粘住，后续字母全变成大写。keyDown 上仍保留 flags 兼容只看单事件标记的应用；
+    keyUp 不带手动 flags，避免把修饰键状态锁死。
     布局里映射不到单个键码的字符（中文 / emoji 等）回退 Unicode 直注。
     """
     if not _QUARTZ_OK:
@@ -61,11 +76,17 @@ def _post_char(ch: str, interval: float) -> None:
     key = char_to_key(ch)
     if key is not None:
         code, flags = key
-        ev_down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
-        ev_up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
-        if flags:
-            Quartz.CGEventSetFlags(ev_down, flags)
-            Quartz.CGEventSetFlags(ev_up, flags)
+        mods: list[int] = []
+        if flags & SHIFT_FLAG:
+            mods.append(SHIFT_KEYCODE)
+        if flags & ALT_FLAG:
+            mods.append(ALT_KEYCODE)
+        for mc in mods:
+            _post_raw_key(mc, True)
+        _post_raw_key(code, True, flags)
+        _post_raw_key(code, False)
+        for mc in reversed(mods):
+            _post_raw_key(mc, False)
     else:
         ev_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
         ev_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
@@ -73,8 +94,8 @@ def _post_char(ch: str, interval: float) -> None:
         utf16_len = len(ch.encode("utf-16-le")) // 2
         Quartz.CGEventKeyboardSetUnicodeString(ev_down, utf16_len, ch)
         Quartz.CGEventKeyboardSetUnicodeString(ev_up, utf16_len, ch)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
     time_sleep(interval)
 
 
@@ -82,10 +103,8 @@ def _post_keycode(code: int, interval: float) -> None:
     """发送功能键（Backspace / Return 等）。"""
     if not _QUARTZ_OK:
         raise RuntimeError("Quartz 不可用，无法注入键盘事件")
-    down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
-    up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+    _post_raw_key(code, True)
+    _post_raw_key(code, False)
     time_sleep(interval)
 
 

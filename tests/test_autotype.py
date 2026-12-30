@@ -130,16 +130,21 @@ def test_char_to_key_with_real_carbon_keymap():
 
 
 def test_post_char_sends_real_keycode_and_modifiers(monkeypatch):
-    """_post_char 必须发真实键码 + 修饰键，而不是 keycode=0 + Unicode 字符串。"""
+    """_post_char 发真实键码 + 真实修饰键 down/up，不能把 Shift 粘住。"""
     events: list[tuple[int, bool, int]] = []
     unicode_calls: list[tuple[str, int]] = []
+    base_flags = 0x20000000  # kCGEventFlagMaskNonCoalesced，CGEvent 默认自带
 
     class FakeQuartz:
         kCGHIDEventTap = 0
 
         @staticmethod
         def CGEventCreateKeyboardEvent(_src, code, down):
-            return {"code": code, "down": down, "flags": 0}
+            return {"code": code, "down": down, "flags": base_flags}
+
+        @staticmethod
+        def CGEventGetFlags(ev):
+            return ev["flags"]
 
         @staticmethod
         def CGEventSetFlags(ev, flags):
@@ -157,20 +162,41 @@ def test_post_char_sends_real_keycode_and_modifiers(monkeypatch):
     monkeypatch.setattr(engine, "time_sleep", lambda s: None)
     monkeypatch.setattr(
         engine, "char_to_key",
-        lambda ch: {"A": (0, engine.SHIFT_FLAG), "h": (4, 0), "密": None}.get(ch),
+        lambda ch: {
+            "A": (0, engine.SHIFT_FLAG),
+            "h": (4, 0),
+            "€": (19, engine.SHIFT_FLAG | engine.ALT_FLAG),
+            "密": None,
+        }.get(ch),
     )
 
     engine.post_char("A")
-    assert events == [(0, True, engine.SHIFT_FLAG), (0, False, engine.SHIFT_FLAG)]
+    assert events == [
+        (engine.SHIFT_KEYCODE, True, base_flags),
+        (0, True, base_flags | engine.SHIFT_FLAG),
+        (0, False, base_flags),
+        (engine.SHIFT_KEYCODE, False, base_flags),
+    ], "Shift 必须有真实 down/up，且 keyUp 不带手动 Shift 标记"
     assert unicode_calls == [], "真键码路径不该再挂 Unicode 字符串"
 
     events.clear()
     engine.post_char("h")
-    assert events == [(4, True, 0), (4, False, 0)]
+    assert events == [(4, True, base_flags), (4, False, base_flags)]
+
+    events.clear()
+    engine.post_char("€")
+    assert events == [
+        (engine.SHIFT_KEYCODE, True, base_flags),
+        (engine.ALT_KEYCODE, True, base_flags),
+        (19, True, base_flags | engine.SHIFT_FLAG | engine.ALT_FLAG),
+        (19, False, base_flags),
+        (engine.ALT_KEYCODE, False, base_flags),
+        (engine.SHIFT_KEYCODE, False, base_flags),
+    ]
 
     events.clear()
     engine.post_char("密")
-    assert events == [(0, True, 0), (0, False, 0)]
+    assert events == [(0, True, base_flags), (0, False, base_flags)]
     assert unicode_calls == [("密", 1), ("密", 1)], "映射不到键码的字符仍走 Unicode 直注兜底"
 
 
